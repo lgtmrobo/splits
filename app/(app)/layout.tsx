@@ -1,3 +1,4 @@
+import { LiveRefresh } from "@/components/shell/live-refresh";
 import { Sidebar } from "@/components/shell/sidebar";
 import { Topbar } from "@/components/shell/topbar";
 import { TweaksPanel } from "@/components/tweaks-panel";
@@ -18,6 +19,7 @@ export default async function AppShellLayout({ children }: { children: React.Rea
         {children}
       </div>
       <TweaksPanel />
+      <LiveRefresh />
     </div>
   );
 }

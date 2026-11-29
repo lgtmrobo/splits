@@ -69,8 +69,8 @@ if (!url || !key) {
 } else {
   try {
     const sb = createClient(url, key, { auth: { persistSession: false } });
-    // races.race_type is the newest migration's column — a cheap "fully migrated" check.
-    const { error } = await sb.from("races").select("id, race_type").limit(1);
+    // gear.strava_snapshot is the newest migration's column — a cheap "fully migrated" check.
+    const { error } = await sb.from("gear").select("id, strava_snapshot").limit(1);
     if (!error) {
       ok("connected, schema up to date");
       dbOk = true;
