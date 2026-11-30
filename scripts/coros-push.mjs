@@ -310,6 +310,28 @@ async function push() {
   console.log(`\ndone: ${ok}/${sessions.length} scheduled. Open COROS app → Sync with your device.`);
 }
 
+// The COROS account here is the owner's, so only push the owner's plans —
+// other athletes' planned_runs share the table. Owner = first allowlist email.
+async function ownerPlanIds(sb) {
+  const owner = (process.env.ALLOWED_EMAILS ?? process.env.ALLOWED_EMAIL ?? "")
+    .split(",")[0]
+    .trim()
+    .toLowerCase();
+  if (!owner) throw new Error("Set ALLOWED_EMAILS (owner first) in .env.local");
+  const { data: athlete, error } = await sb
+    .from("athletes")
+    .select("id")
+    .ilike("email", owner)
+    .single();
+  if (error || !athlete) throw new Error(`No athlete with email ${owner}`);
+  const { data: plans, error: planErr } = await sb
+    .from("training_plans")
+    .select("id")
+    .eq("athlete_id", athlete.id);
+  if (planErr) throw planErr;
+  return plans.map((p) => p.id);
+}
+
 // Replace COROS entries on specific dates with whatever planned_runs now holds
 // for those dates. Existing programs are dumped to coros-backup-<ts>.json first
 // because deleted ad-hoc structured workouts can't be recovered from the API.
@@ -332,6 +354,7 @@ async function resync() {
   const { data: runs, error } = await sb
     .from("planned_runs")
     .select("scheduled_date, workout_type, target_distance_m, description")
+    .in("plan_id", await ownerPlanIds(sb))
     .in("scheduled_date", dates);
   if (error) throw error;
 
