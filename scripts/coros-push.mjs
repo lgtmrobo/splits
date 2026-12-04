@@ -23,6 +23,9 @@ for (const line of env.split("\n")) {
 }
 
 const REGION = process.env.COROS_REGION || "us";
+// Splits athlete whose planned runs belong on this COROS account. The DB is
+// multi-user, so date-based lookups must be scoped to this athlete.
+const ATHLETE_ID = process.env.COROS_ATHLETE_ID || "d5c3678a-cbe2-48fe-a4be-1881f719ba92";
 const BASE = {
   eu: "https://teameuapi.coros.com",
   us: "https://teamapi.coros.com",
@@ -331,7 +334,8 @@ async function resync() {
   );
   const { data: runs, error } = await sb
     .from("planned_runs")
-    .select("scheduled_date, workout_type, target_distance_m, description")
+    .select("scheduled_date, workout_type, target_distance_m, description, training_plans!inner(athlete_id)")
+    .eq("training_plans.athlete_id", ATHLETE_ID)
     .in("scheduled_date", dates);
   if (error) throw error;
 
