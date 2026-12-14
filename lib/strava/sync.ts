@@ -1,3 +1,4 @@
+import { RUN_TYPE, RUN_TYPES, TRI_TYPES } from "@/lib/activities/sports";
 import { historyFromMs } from "@/lib/auth/history";
 import { stravaFetch } from "@/lib/strava/client";
 import { createServiceRoleSupabase } from "@/lib/supabase/server";
@@ -10,8 +11,24 @@ import type {
   StravaSummaryActivity,
 } from "@/lib/strava/types";
 
-// Activity types we ingest. Keep broad; filter at display time.
-const ALLOWED_TYPES = new Set(["Run", "TrailRun"]);
+/**
+ * Activity types we ingest for this athlete: runs, plus swims and rides
+ * once they have a triathlon race on their calendar.
+ */
+async function allowedTypes(athleteId: string): Promise<Set<string>> {
+  const { data, error } = await createServiceRoleSupabase()
+    .from("races")
+    .select("id")
+    .eq("athlete_id", athleteId)
+    .in("race_type", ["ironman_70_3", "ironman"])
+    .limit(1);
+  if (error) {
+    // e.g. migration 00015 not applied yet: keep syncing runs as before.
+    console.error("[sync] race type lookup failed; syncing runs only", error);
+    return new Set(RUN_TYPES);
+  }
+  return new Set(data?.length ? TRI_TYPES : RUN_TYPES);
+}
 
 /**
  * Map a Strava summary activity to our DB row shape.
@@ -67,6 +84,7 @@ export async function backfillActivities(athleteId: string, years = 2) {
   const windowStartMs = Date.now() - years * 365 * 24 * 60 * 60 * 1000;
   const fromMs = await historyFromMs(athleteId);
   const after = Math.floor(Math.max(windowStartMs, fromMs ?? 0) / 1000);
+  const allowed = await allowedTypes(athleteId);
   const perPage = 200;
   let page = 1;
   let totalInserted = 0;
@@ -79,7 +97,7 @@ export async function backfillActivities(athleteId: string, years = 2) {
     if (batch.length === 0) break;
 
     const rows = batch
-      .filter((a) => ALLOWED_TYPES.has(a.type))
+      .filter((a) => allowed.has(a.type))
       .map((a) => mapActivity(a, athleteId));
     if (rows.length > 0) {
       const { error } = await supabase.from("activities").upsert(rows, {
@@ -163,7 +181,7 @@ export async function upsertActivity(athleteId: string, activityId: number) {
     athleteId,
     `/activities/${activityId}`,
   );
-  if (!ALLOWED_TYPES.has(a.type)) return { skipped: true as const };
+  if (!(await allowedTypes(athleteId)).has(a.type)) return { skipped: true as const };
   // Invited athletes only get activities from when they connected.
   const fromMs = await historyFromMs(athleteId);
   if (fromMs !== null && new Date(a.start_date).getTime() < fromMs) {
@@ -263,7 +281,8 @@ async function sumDistanceByGear(
     supabase
       .from("activities")
       .select("id, gear_id, distance_m, moving_time_s")
-      .eq("athlete_id", athleteId),
+      .eq("athlete_id", athleteId)
+      .eq("type", RUN_TYPE),
     supabase
       .from("activity_gear_segments")
       .select("activity_id, seq, gear_id, distance_m, moving_time_s")
@@ -330,6 +349,8 @@ export async function syncGear(athleteId: string) {
     .from("activities")
     .select("gear_id")
     .eq("athlete_id", athleteId)
+    // Shoes only — a triathlete's rides carry their bike's gear id.
+    .eq("type", RUN_TYPE)
     .not("gear_id", "is", null);
 
   const ids = new Set<string>();
@@ -339,22 +360,30 @@ export async function syncGear(athleteId: string) {
   // ones referenced by recently-synced activities — otherwise a shoe's total
   // goes stale the moment it drops out of the athlete's active rotation
   // (e.g. its last activity gets reassigned to a different shoe).
-  const { data: knownGear } = await supabase
+  const { data: knownGear, error: knownErr } = await supabase
     .from("gear")
-    .select("id, baseline_m")
+    .select(
+      "id, baseline_m, name, brand_name, model_name, description, retired, primary_shoe, strava_snapshot",
+    )
     .eq("athlete_id", athleteId)
     .not("id", "like", "local_%");
+  // Without these rows every shoe would be treated as new and Strava's
+  // values would overwrite edits made in Splits, so don't carry on.
+  if (knownErr) throw new Error(`[gear] load failed: ${knownErr.message}`);
   const baselineById = new Map<string, number>();
+  type KnownGear = NonNullable<typeof knownGear>[number];
+  const knownById = new Map<string, KnownGear>();
   for (const g of knownGear ?? []) {
     ids.add(g.id);
     baselineById.set(g.id, Number(g.baseline_m ?? 0));
+    knownById.set(g.id, g);
   }
 
   // Pull all locally-added shoes once for merge-by-name matching.
   const { data: localShoes } = await supabase
     .from("gear")
     .select(
-      "id, name, brand_name, model_name, distance_m, baseline_m, nickname, primary_shoe, retired",
+      "id, name, brand_name, model_name, description, distance_m, baseline_m, nickname, primary_shoe, retired",
     )
     .eq("athlete_id", athleteId)
     .like("id", "local_%");
@@ -387,26 +416,66 @@ export async function syncGear(athleteId: string) {
       Number(local?.baseline_m ?? local?.distance_m ?? 0);
     const mergedNickname = local?.nickname ?? g.nickname ?? null;
 
+    // Fields the athlete can also edit in Splits (shoe form) take Strava's
+    // value only when Strava's value changed since the last sync; otherwise
+    // the row keeps what's there, so retiring or renaming a shoe in Splits
+    // sticks. Whichever side changed most recently wins.
+    const known = knownById.get(g.id);
+    const current = known ?? (local ? { ...local } : null);
+    const snapshot = (known?.strava_snapshot ?? null) as Record<
+      string,
+      unknown
+    > | null;
+    const strava = {
+      name: g.name,
+      brand_name: g.brand_name,
+      model_name: g.model_name,
+      description: g.description ?? null,
+      retired: g.retired,
+      primary_shoe: g.primary,
+    };
+    const pick = <K extends keyof typeof strava>(k: K): (typeof strava)[K] => {
+      if (!current) return strava[k];
+      // No snapshot yet (first sync since snapshots existed, or a local shoe
+      // merging in): treat Strava as unchanged and keep the row's value.
+      const changed = snapshot != null && snapshot[k] !== strava[k];
+      return changed
+        ? strava[k]
+        : ((current as Record<string, unknown>)[k] as (typeof strava)[K]);
+    };
+    const primaryShoe = pick("primary_shoe");
+
     await supabase.from("gear").upsert(
       {
         id: g.id,
         athlete_id: athleteId,
-        name: g.name,
-        brand_name: g.brand_name,
-        model_name: g.model_name,
-        description: g.description,
+        name: pick("name"),
+        brand_name: pick("brand_name"),
+        model_name: pick("model_name"),
+        description: pick("description"),
         distance_m:
           baseline +
           (loggedByGear.get(g.id) ?? 0) +
           (local ? (loggedByGear.get(local.id) ?? 0) : 0),
         baseline_m: baseline,
-        retired: g.retired,
-        primary_shoe: g.primary,
+        retired: pick("retired"),
+        primary_shoe: primaryShoe,
         nickname: mergedNickname,
+        strava_snapshot: strava,
         synced_at: new Date().toISOString(),
       },
       { onConflict: "id" },
     );
+
+    // Splits keeps a single primary shoe (see saveShoe). If Strava just made
+    // this one primary, clear the flag everywhere else.
+    if (primaryShoe && !current?.primary_shoe) {
+      await supabase
+        .from("gear")
+        .update({ primary_shoe: false })
+        .eq("athlete_id", athleteId)
+        .neq("id", g.id);
+    }
 
     if (local && local.id !== g.id) {
       // Re-link any activities pointing at the old local id, then drop it.

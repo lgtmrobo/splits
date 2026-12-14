@@ -9,18 +9,18 @@
     "start": "next start",
     "typecheck": "tsc --noEmit",
     "screenshots": "node scripts/screenshot.mjs",
-    "test": "node --experimental-strip-types --test scripts/test-gear-segments.mjs scripts/test-fitness.mjs scripts/test-plan-csv.mjs",
+    "test": "node --experimental-strip-types --test scripts/test-gear-segments.mjs scripts/test-fitness.mjs scripts/test-plan-csv.mjs scripts/test-tri.mjs scripts/test-units.mjs",
     "check-env": "node scripts/check-env.mjs"
   },
   "dependencies": {
-    "@anthropic-ai/sdk": "^0.32.1",
+    "@anthropic-ai/sdk": "^1.13.0",
     "@mapbox/polyline": "^1.2.1",
     "@supabase/ssr": "^0.12.7",
     "@supabase/supabase-js": "^2.118.0",
     "geist": "^1.3.1",
     "mapbox-gl": "^3.23.1",
     "motion": "^12.43.0",
-    "next": "16.4.4",
+    "next": "16.4.6",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },
